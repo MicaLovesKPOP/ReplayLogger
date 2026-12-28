@@ -1,153 +1,108 @@
-const fs = require('fs');
-const path = require('path');
+'use strict';
 
-const logFilePath = path.join(__dirname, 'log.txt');
+const fs = require('node:fs');
+const path = require('node:path');
+const { createHash } = require('node:crypto');
 
-fs.unlink(logFilePath, (err) => {
-    if (err) {
-        return;
-    }
-});
+const filename = '_!lastracereplay!_.rpl';
 
-const usernameFilePath = path.join(__dirname, 'username.ini');
-let replayFilePath;
-
-fs.readFile(usernameFilePath, 'utf8', (err, data) => {
-    if (err) {
-        return;
-    }
-    const username = data.trim();
-    replayFilePath = `C:\\Users\\${username}\\AppData\\Local\\Crashday\\replays\\_!lastracereplay!_.rpl`;
-    console.log(`username.ini file path: ${usernameFilePath}`);
-    console.log(`Replay file path: ${replayFilePath}`);
-});
-
-let latestLogFilePath = null;
-
-const interval = setInterval(() => {
-    if (fs.existsSync(replayFilePath)) {
-        try {
-            // Get the modification date of the replay file
-            const replayFileStats = fs.statSync(replayFilePath);
-            const replayFileModDate = replayFileStats.mtime;
-
-            // Create the output directory
-            const outputDirName = replayFileModDate.toISOString().slice(0, 10);
-            const outputDirPath = path.join(path.dirname(replayFilePath), outputDirName);
-            if (!fs.existsSync(outputDirPath)) {
-                fs.mkdirSync(outputDirPath);
-            }
-
-            // Find the next available sequential number for file names
-            let nextNumber = 1;
-            while (fs.existsSync(path.join(outputDirPath, `event${nextNumber}.log`))) {
-                nextNumber++;
-            }
-
-            // Replace the desired output file name
-            const gamemodeMatch = fs.readFileSync(replayFilePath, 'utf8').match(/gamevar=(\S+)/);
-            const gamemodeValue = gamemodeMatch ? gamemodeMatch[1] : 'unknown';
-            const outputFileName = `event${nextNumber} ${getFormattedTime(replayFileModDate)} ${gamemodeValue}.log`;
-            latestLogFilePath = path.join(outputDirPath, outputFileName);
-
-            // Read the .rpl file
-            fs.readFile(replayFilePath, 'utf8', (err, data) => {
-                if (err) {
-                    console.error(err);
-                    return;
-                }
-
-                // Process replay file data and extract relevant information
-
-                // Write the data to the latest log file
-                fs.writeFile(latestLogFilePath, replayDetails, 'utf8', (err) => {
-                    if (err) {
-                        console.error(err);
-                        return;
-                    }
-
-                    console.log(`Latest replay details saved to ${outputFileName}`);
-
-                    // Remove older log files
-                    removeOlderLogFiles(outputDirPath, latestLogFilePath);
-
-                    // Update file names to remove gaps and ensure sequential numbering
-                    updateFileNames(outputDirPath);
-                });
-            });
-
-            // Helper function to remove older log files
-            function removeOlderLogFiles(outputDirPath, latestLogFilePath) {
-                fs.readdir(outputDirPath, (err, files) => {
-                    if (err) {
-                        console.error(err);
-                        return;
-                    }
-                    files.forEach((file) => {
-                        if (file !== latestLogFilePath.split(path.sep).pop()) {
-                            const filePath = path.join(outputDirPath, file);
-                            fs.unlink(filePath, (err) => {
-                                if (err) {
-                                    console.error(`Error deleting file ${filePath}:`, err);
-                                } else {
-                                    console.log(`Deleted file: ${filePath}`);
-                                }
-                            });
-                        }
-                    });
-                });
-            }
-
-// Function to update file names to remove gaps and ensure sequential numbering
-function updateFileNames(folderPath) {
-    fs.readdir(folderPath, (err, files) => {
-        if (err) {
-            console.error(`Error reading folder ${folderPath}:`, err);
-            return;
-        }
-
-        // Extract existing sequential numbers from file names with .log extension
-        const existingNumbers = files
-            .filter((file) => file.endsWith('.log'))
-            .map((file) => {
-                const match = file.match(/^event(\d+)\.log$/);
-                return match ? parseInt(match[1]) : null;
-            })
-            .filter((number) => number !== null);
-
-        // Find the maximum existing sequential number
-        const maxNumber = Math.max(...existingNumbers);
-
-        // Find the next available sequential number
-        const nextNumber = maxNumber !== -Infinity ? maxNumber + 1 : 1;
-
-        files.forEach((file) => {
-            const expectedName = `event${nextNumber}.log`;
-            if (file !== expectedName) {
-                const oldFilePath = path.join(folderPath, file);
-                const newFilePath = path.join(folderPath, expectedName);
-                fs.rename(oldFilePath, newFilePath, (err) => {
-                    if (err) {
-                        console.error(`Error renaming file ${oldFilePath} to ${newFilePath}:`, err);
-                    } else {
-                        console.log(`Renamed file: ${oldFilePath} to ${newFilePath}`);
-                    }
-                });
-            }
-        });
-    });
+function regular(file) {
+  const stat = fs.lstatSync(file, { bigint: true });
+  if (!stat.isFile()) throw new Error('Expected a regular file');
+  return stat;
 }
 
-			
-        } catch (err) {
-            console.error(err);
-        }
-    } else {
-        console.log('Replay file not found');
-    }
-}, 10000);
+function readSnapshot(file) {
+  const before = regular(file);
+  if (!before.size) return null;
+  const bytes = fs.readFileSync(file);
+  const after = regular(file);
+  if (BigInt(bytes.length) !== after.size ||
+      ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'].some(k => before[k] !== after[k])) return null;
+  const key = createHash('sha256').update(bytes).digest('hex');
+  return { bytes, key, time: after.mtimeNs.toString() };
+}
 
-// Helper function to get the formatted time
-function getFormattedTime(date) {
-    return date.toLocaleTimeString('en-US', { hour12: false, hour: '2-digit', minute: '2-digit' }).replace(/:/g, '.');
+function createLogger(input, archive) {
+  const source = fs.realpathSync(input);
+  const destination = fs.realpathSync(archive);
+  for (const dir of [source, destination]) {
+    if (!fs.statSync(dir).isDirectory()) throw new Error('Choose existing directories');
+  }
+  const rel = path.relative(source, destination);
+  if (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep))
+    throw new Error('Keep the archive outside the replay directory');
+
+  let previous;
+  return function poll() {
+    let snapshot;
+    try {
+      snapshot = readSnapshot(path.join(source, filename));
+    } catch (error) {
+      previous = undefined;
+      if (error.code === 'ENOENT') return 'waiting';
+      throw error;
+    }
+    if (!snapshot) {
+      previous = undefined;
+      return 'waiting';
+    }
+    const { bytes, key, time } = snapshot;
+    const id = time + '-' + key;
+    if (previous !== id) {
+      previous = id;
+      return 'settling';
+    }
+
+    // Only the digest enters the path. Treat the replay as binary, never as commands.
+    const folder = path.join(destination, key);
+    const copy = path.join(folder, 'replay.rpl');
+    const log = path.join(folder, 'event.log');
+    const mode = /gamevar=([A-Za-z0-9_-]{1,48})(?=[\s\x00]|$)/.exec(bytes.toString('latin1'))?.[1];
+    const details = Buffer.from('SHA256: ' + key + '\nBytes: ' + bytes.length +
+      '\nGame mode hint: ' + (mode || 'unknown') + '\n');
+
+    try {
+      fs.mkdirSync(folder);
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      if (!fs.lstatSync(folder).isDirectory()) throw new Error('Archive path conflict');
+      regular(copy);
+      regular(log);
+      if (!fs.readFileSync(copy).equals(bytes) || !fs.readFileSync(log).equals(details))
+        throw new Error('Existing archive differs. Inspect it before retrying.');
+      return 'unchanged';
+    }
+    fs.writeFileSync(copy, bytes, { flag: 'wx' });
+    if (!fs.readFileSync(copy).equals(bytes)) throw new Error('Replay copy mismatch');
+    fs.writeFileSync(log, details, { flag: 'wx' });
+    return 'saved';
+  };
+}
+
+module.exports = { createLogger };
+
+if (require.main === module) {
+  if (process.argv.length !== 4) {
+    console.error('Usage: node ReplayLogger.js <replay-directory> <separate-archive-directory>');
+    process.exitCode = 2;
+  } else {
+    try {
+      const poll = createLogger(process.argv[2], process.argv[3]);
+      function tick() {
+        try {
+          if (poll() === 'saved') console.log('Saved a replay and event log.');
+        } catch (error) {
+          console.error('Archive stopped. Check input, permissions and incomplete archives.', error.code || '');
+          process.exitCode = 1;
+          return;
+        }
+        setTimeout(tick, 10000);
+      }
+      tick();
+    } catch {
+      console.error('Check the input and separate archive directories.');
+      process.exitCode = 2;
+    }
+  }
 }
